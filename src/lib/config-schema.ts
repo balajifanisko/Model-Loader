@@ -288,7 +288,7 @@ export function normalizeModelConfig(config: ModelConfig): ModelConfig {
   };
 }
 
-export function configCoversIntersection(
+export function countIntersectionMatches(
   configs: ConfigurationTraits[],
   intersection: {
     gender: string;
@@ -296,7 +296,7 @@ export function configCoversIntersection(
     subGroupValue: string;
     ageGroup: string;
   }
-): boolean {
+): number {
   const target = {
     gender: resolveGender(intersection.gender),
     regionKey: resolveRegionEthnicity(intersection.regionKey),
@@ -307,7 +307,7 @@ export function configCoversIntersection(
     ageGroup: resolveAgeGroup(normalizeDashes(intersection.ageGroup)),
   };
 
-  return configs.some((config) => {
+  return configs.filter((config) => {
     const normalized = normalizeConfigurationTraits(config);
     return (
       normalized.gender === target.gender &&
@@ -315,7 +315,19 @@ export function configCoversIntersection(
       normalized.subGroup === target.subGroupValue &&
       normalized.ageGroup === target.ageGroup
     );
-  });
+  }).length;
+}
+
+export function configCoversIntersection(
+  configs: ConfigurationTraits[],
+  intersection: {
+    gender: string;
+    regionKey: string;
+    subGroupValue: string;
+    ageGroup: string;
+  }
+): boolean {
+  return countIntersectionMatches(configs, intersection) > 0;
 }
 
 export function countLibraryProfilesForView(

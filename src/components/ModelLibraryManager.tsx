@@ -25,19 +25,24 @@ export function ModelLibraryManager({
   );
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
-  const handleFormalApproval = (e: FormEvent) => {
+  const [isApproving, setIsApproving] = useState(false);
+
+  const handleFormalApproval = async (e: FormEvent) => {
     e.preventDefault();
     setErrorNotification(null);
     setSuccessMessage(null);
+    setIsApproving(true);
 
     try {
-      finalizeAndApproveConfig(profileName, currentFormTraits);
+      await finalizeAndApproveConfig(profileName, currentFormTraits);
       setProfileName("");
       setSuccessMessage("Configuration approved and locked to your library.");
     } catch (err) {
       setErrorNotification(
         err instanceof Error ? err.message : "Approval failed."
       );
+    } finally {
+      setIsApproving(false);
     }
   };
 
@@ -82,8 +87,12 @@ export function ModelLibraryManager({
           </p>
         )}
 
-        <Button type="submit" className="w-full text-xs font-semibold">
-          Verify & Issue Formal Approval
+        <Button
+          type="submit"
+          disabled={isApproving}
+          className="w-full text-xs font-semibold"
+        >
+          {isApproving ? "Approving..." : "Verify & Issue Formal Approval"}
         </Button>
       </form>
 
@@ -108,7 +117,8 @@ export function ModelLibraryManager({
                   <p className="font-semibold text-foreground">{item.name}</p>
                   <p className="mt-0.5 text-muted-foreground">
                     {item.gender} • {item.ageGroup} •{" "}
-                    {getRegionLabel(item.regionEthnicity)} • {item.subGroup}
+                    {getRegionLabel(item.regionEthnicity)}
+                    {item.subGroup ? ` • ${item.subGroup}` : ""}
                   </p>
                 </div>
                 <span className="rounded-full bg-emerald-500/10 px-2 py-1 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">

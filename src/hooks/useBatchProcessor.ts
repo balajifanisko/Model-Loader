@@ -8,12 +8,16 @@ import {
 } from "@/ai/flows/generate-model-images";
 import {
   getBatchDisplayName,
+  getRecordString,
+  normalizeConfigurationTraits,
   parseBatchPromptInput,
   toConfigurationTraitsFromRecord,
 } from "@/lib/config-schema";
 import {
   useConfigurationTracker,
+  type ConfigurationTraits,
 } from "@/hooks/useConfigurationTracker";
+import type { FormDataType } from "@/lib/types";
 
 /** Tier 1: 10 IPM → 3 models × 3 images = 9 images per wave. */
 const BATCH_WAVE_SIZE = 3;
@@ -29,6 +33,7 @@ export type BatchItemStatus =
 
 export interface BatchItem {
   id: string;
+  historyId?: string;
   displayName: string;
   config: Record<string, unknown>;
   status: BatchItemStatus;
@@ -42,7 +47,33 @@ export interface BatchItem {
   error?: string;
 }
 
+export interface SkippedBatchItem {
+  name: string;
+  reasons: string[];
+  matchedIn: string[];
+}
+
+export interface LoadBatchResult {
+  queued: number;
+  skipped: SkippedBatchItem[];
+}
+
 type BatchPrompts = NonNullable<BatchItem["prompts"]>;
+
+function clientTraitHash(traits: ConfigurationTraits): string {
+  const normalized = normalizeConfigurationTraits(traits);
+  return [
+    normalized.gender,
+    normalized.ageGroup,
+    normalized.regionEthnicity,
+    normalized.subGroup,
+    normalized.skinTone,
+    normalized.bodyType,
+    normalized.hairStyle,
+    normalized.hairColor,
+    normalized.facialHair ?? "",
+  ].join("|");
+}
 
 function createSeed(): string {
   return Math.floor(1000000000 + Math.random() * 9000000000).toString();
@@ -107,12 +138,55 @@ async function generateProfilesForItem(
   }
 }
 
-export function useBatchProcessor() {
+async function saveBatchItemToHistory(params: {
+  seed: string;
+  name: string;
+  config: Record<string, unknown>;
+  prompts: BatchPrompts;
+  images: { straight: string; left: string; right: string };
+}): Promise<{
+  historyId?: string;
+  images: { straight: string; left: string; right: string };
+}> {
+  const promptInput = parseBatchPromptInput(params.config);
+  const formData: FormDataType = {
+    ...promptInput,
+    facialHair: promptInput.facialHair ?? undefined,
+    engines: { imagen: true, openai: false },
+  };
+
+  try {
+    const res = await fetch("/api/model/history", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        seed: params.seed,
+        name: params.name,
+        source: "batch",
+        formData,
+        prompts: params.prompts,
+        imageResults: { imagen: params.images },
+      }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      return {
+        historyId: data.item?.id,
+        images: data.item?.imageResults?.imagen ?? params.images,
+      };
+    }
+  } catch (err) {
+    console.warn("Failed to persist batch item to history:", err);
+  }
+  return { images: params.images };
+}
+
+export function useBatchProcessor(onHistorySaved?: () => void) {
   const [batchQueue, setBatchQueue] = useState<BatchItem[]>([]);
   const [isProcessing, setIsProcessing] = useState(false);
   const batchQueueRef = useRef<BatchItem[]>([]);
   const processingRef = useRef(false);
-  const { finalizeAndApproveConfig } = useConfigurationTracker();
+  const { approveModelWithAssets } = useConfigurationTracker();
 
   const setQueue = useCallback(
     (updater: BatchItem[] | ((prev: BatchItem[]) => BatchItem[])) => {
@@ -135,7 +209,7 @@ export function useBatchProcessor() {
   );
 
   const loadJsonBatch = useCallback(
-    (jsonString: string) => {
+    async (jsonString: string): Promise<LoadBatchResult> => {
       let parsed: unknown;
       try {
         parsed = JSON.parse(jsonString);
@@ -148,23 +222,132 @@ export function useBatchProcessor() {
         throw new Error("JSON array is empty. Add at least one model config.");
       }
 
-      const newQueue: BatchItem[] = items.map((item, index) => {
+      const parsedEntries = items.map((item, index) => {
         if (!item || typeof item !== "object" || Array.isArray(item)) {
           throw new Error(
             `Invalid entry at index ${index}. Each item must be a JSON object.`
           );
         }
         const config = item as Record<string, unknown>;
-        return {
-          id: `batch_${crypto.randomUUID()}`,
-          displayName: getBatchDisplayName(config, `Model #${index + 1}`),
+        const explicitName = getRecordString(
           config,
-          status: "Pending" as BatchItemStatus,
-        };
+          "Model Name",
+          "name",
+          "modelName"
+        );
+        const displayName = getBatchDisplayName(config, `Model #${index + 1}`);
+        const traits = toConfigurationTraitsFromRecord(config);
+        return { index, config, explicitName, displayName, traits };
       });
 
-      setQueue((prev) => [...prev, ...newQueue]);
-      return true;
+      // Check against server (studio_models + model_histories)
+      const checkRes = await fetch("/api/model/check-duplicates", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          items: parsedEntries.map((entry) => ({
+            index: entry.index,
+            name: entry.explicitName || undefined,
+            traits: entry.traits,
+          })),
+        }),
+      });
+
+      if (!checkRes.ok) {
+        const errData = await checkRes.json().catch(() => ({}));
+        throw new Error(
+          errData.error || "Failed to check existing models in database."
+        );
+      }
+
+      const checkData = (await checkRes.json()) as {
+        duplicates: Array<{
+          index: number;
+          name: string;
+          reasons: Array<"name" | "traits">;
+          matchedIn: Array<"approved" | "history">;
+        }>;
+      };
+
+      const dbDuplicateMap = new Map<
+        number,
+        { reasons: Array<"name" | "traits">; matchedIn: Array<"approved" | "history"> }
+      >();
+      for (const dup of checkData.duplicates ?? []) {
+        dbDuplicateMap.set(dup.index, {
+          reasons: dup.reasons,
+          matchedIn: dup.matchedIn,
+        });
+      }
+
+      // Also guard against duplicates already in the active batch queue or within the pasted JSON
+      const seenNames = new Set<string>(
+        batchQueueRef.current
+          .map((q) =>
+            getRecordString(q.config, "Model Name", "name", "modelName")
+              .trim()
+              .toLowerCase()
+          )
+          .filter(Boolean)
+      );
+      const seenTraits = new Set<string>(
+        batchQueueRef.current
+          .map((q) => {
+            const t = toConfigurationTraitsFromRecord(q.config);
+            return t.subGroup ? clientTraitHash(t) : "";
+          })
+          .filter(Boolean)
+      );
+
+      const newQueue: BatchItem[] = [];
+      const skipped: SkippedBatchItem[] = [];
+
+      for (const entry of parsedEntries) {
+        const dbMatch = dbDuplicateMap.get(entry.index);
+        const normName = entry.explicitName.trim().toLowerCase();
+        const tHash = entry.traits.subGroup ? clientTraitHash(entry.traits) : "";
+
+        const reasons = new Set<string>(dbMatch?.reasons ?? []);
+        const matchedIn = new Set<string>(
+          (dbMatch?.matchedIn ?? []).map((loc) =>
+            loc === "approved" ? "Approved" : "History"
+          )
+        );
+
+        if (normName && seenNames.has(normName)) {
+          reasons.add("name");
+          matchedIn.add("Queue");
+        }
+        if (tHash && seenTraits.has(tHash)) {
+          reasons.add("traits");
+          matchedIn.add("Queue");
+        }
+
+        if (reasons.size > 0) {
+          skipped.push({
+            name: entry.displayName,
+            reasons: Array.from(reasons),
+            matchedIn: Array.from(matchedIn),
+          });
+          continue;
+        }
+
+        if (normName) seenNames.add(normName);
+        if (tHash) seenTraits.add(tHash);
+
+        newQueue.push({
+          id: `batch_${crypto.randomUUID()}`,
+          displayName: entry.displayName,
+          config: entry.config,
+          status: "Pending" as BatchItemStatus,
+        });
+      }
+
+      if (newQueue.length > 0) {
+        setQueue((prev) => [...prev, ...newQueue]);
+      }
+
+      return { queued: newQueue.length, skipped };
     },
     [setQueue]
   );
@@ -194,7 +377,6 @@ export function useBatchProcessor() {
         updateItem(id, { status: "Generating Images" })
       );
 
-      // Phase 2: all hero images in parallel (up to 3 IPM)
       const heroResults = await Promise.all(
         readyForHero.map(({ id, prompts }) =>
           generateHeroForItem(id, prompts)
@@ -216,7 +398,6 @@ export function useBatchProcessor() {
 
       if (readyForProfiles.length === 0) return;
 
-      // Phase 3: all profile images in parallel (up to 6 IPM)
       const profileResults = await Promise.all(
         readyForProfiles.map(({ id, prompts, straight }) =>
           generateProfilesForItem(id, prompts, straight)
@@ -227,16 +408,29 @@ export function useBatchProcessor() {
         if ("error" in result) {
           updateItem(result.id, { status: "Failed", error: result.error });
         } else {
-          updateItem(result.id, {
-            status: "Review",
+          const seed = createSeed();
+          const item = batchQueueRef.current.find((i) => i.id === result.id);
+          const persisted = await saveBatchItemToHistory({
+            seed,
+            name: item?.displayName || `Batch Model ${seed}`,
+            config: item?.config || {},
             prompts: result.prompts,
             images: result.images,
-            seed: createSeed(),
+          });
+          if (persisted.historyId) {
+            onHistorySaved?.();
+          }
+          updateItem(result.id, {
+            status: "Review",
+            historyId: persisted.historyId,
+            prompts: result.prompts,
+            images: persisted.images,
+            seed,
           });
         }
       }
     },
-    [updateItem]
+    [onHistorySaved, updateItem]
   );
 
   const processBatchWaves = useCallback(async () => {
@@ -274,25 +468,41 @@ export function useBatchProcessor() {
   }, [processBatchWaves]);
 
   const approveItem = useCallback(
-    (id: string, name: string) => {
+    async (id: string, name: string) => {
       const item = batchQueueRef.current.find((i) => i.id === id);
       if (!item?.images) {
         throw new Error("No images available to approve.");
       }
 
-      finalizeAndApproveConfig(
-        name,
-        toConfigurationTraitsFromRecord(item.config)
+      const marketingArchetype = getRecordString(
+        item.config,
+        "marketingArchetype",
+        "Marketing Archetype"
       );
-      updateItem(id, { status: "Approved" });
+
+      const approved = await approveModelWithAssets({
+        historyId: item.historyId,
+        name,
+        seed: item.seed,
+        traits: toConfigurationTraitsFromRecord(item.config),
+        marketingArchetype: marketingArchetype || undefined,
+        prompts: item.prompts,
+        imageResults: { imagen: item.images },
+      });
+
+      updateItem(id, {
+        status: "Approved",
+        images: approved.imageResults?.imagen ?? item.images,
+      });
     },
-    [finalizeAndApproveConfig, updateItem]
+    [approveModelWithAssets, updateItem]
   );
 
   const regenerateItem = useCallback(
     (id: string) => {
       updateItem(id, {
         status: "Pending",
+        historyId: undefined,
         images: undefined,
         prompts: undefined,
         seed: undefined,
@@ -305,6 +515,65 @@ export function useBatchProcessor() {
     [processBatchWaves, updateItem]
   );
 
+  const regenerateAngle = useCallback(
+    async (
+      id: string,
+      angle: "straight" | "left" | "right",
+      customPrompt?: string
+    ) => {
+      const item = batchQueueRef.current.find((i) => i.id === id);
+      if (!item?.images || !item?.prompts) {
+        throw new Error("Model images are not available yet.");
+      }
+
+      const promptKey = `${angle}Prompt` as
+        | "straightPrompt"
+        | "leftPrompt"
+        | "rightPrompt";
+      const promptToUse = customPrompt?.trim() || item.prompts[promptKey];
+
+      const res = await fetch("/api/model/regenerate-angle", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          historyId: item.historyId,
+          angle,
+          engine: "imagen",
+          prompt: promptToUse,
+          straightReferenceUrl: item.images.straight,
+          seed: item.seed,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || `Failed to regenerate ${angle} image.`);
+      }
+
+      setQueue((prev) =>
+        prev.map((curr) => {
+          if (curr.id !== id || !curr.images || !curr.prompts) return curr;
+          return {
+            ...curr,
+            images: {
+              ...curr.images,
+              [angle]: data.imageUrl,
+            },
+            prompts: {
+              ...curr.prompts,
+              [promptKey]: data.prompt ?? promptToUse,
+            },
+          };
+        })
+      );
+
+      if (item.historyId) {
+        onHistorySaved?.();
+      }
+    },
+    [onHistorySaved, setQueue]
+  );
+
   return {
     batchQueue,
     isProcessing,
@@ -312,5 +581,6 @@ export function useBatchProcessor() {
     startBatch,
     approveItem,
     regenerateItem,
+    regenerateAngle,
   };
 }

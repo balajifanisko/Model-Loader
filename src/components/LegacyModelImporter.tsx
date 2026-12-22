@@ -36,9 +36,12 @@ export function LegacyModelImporter({
   const [jsonInput, setJsonInput] = useState("");
   const [importError, setImportError] = useState<string | null>(null);
 
-  const handleForceAdd = () => {
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const handleForceAdd = async () => {
+    setIsSubmitting(true);
     try {
-      finalizeAndApproveConfig(manualName, currentFormTraits);
+      await finalizeAndApproveConfig(manualName, currentFormTraits);
       setManualName("");
       setConfirmOpen(false);
       toast({
@@ -52,13 +55,16 @@ export function LegacyModelImporter({
         title: "Could not add model",
         description: err instanceof Error ? err.message : "Import failed.",
       });
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
-  const handleBulkImport = () => {
+  const handleBulkImport = async () => {
     setImportError(null);
+    setIsSubmitting(true);
     try {
-      const result = importLegacyFromJson(jsonInput);
+      const result = await importLegacyFromJson(jsonInput);
       setJsonInput("");
 
       const parts = [`${result.imported} imported`, `${result.skipped} skipped`];
@@ -76,6 +82,8 @@ export function LegacyModelImporter({
       }
     } catch (err) {
       setImportError(err instanceof Error ? err.message : "Import failed.");
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -120,7 +128,7 @@ export function LegacyModelImporter({
           type="button"
           variant="secondary"
           className="w-full"
-          disabled={!manualName.trim()}
+          disabled={!manualName.trim() || isSubmitting}
           onClick={() => setConfirmOpen(true)}
         >
           Force Add Current
@@ -152,10 +160,10 @@ export function LegacyModelImporter({
         <Button
           type="button"
           className="w-full"
-          disabled={!jsonInput.trim()}
+          disabled={!jsonInput.trim() || isSubmitting}
           onClick={handleBulkImport}
         >
-          Import to Matrix
+          {isSubmitting ? "Importing..." : "Import to Matrix"}
         </Button>
       </section>
 

@@ -6,6 +6,7 @@
  * @see https://ai.google.dev/gemini-api/docs/get-started
  */
 
+import path from 'path';
 import { getGeminiClient, IMAGE_MODEL } from '@/ai/gemini-client';
 
 const IMAGE_RESPONSE_FORMAT = {
@@ -26,15 +27,50 @@ export interface GenerateModelImagesOutput {
   imagen?: { straight: string; left: string; right: string };
 }
 
-function dataUriToBase64Parts(dataUri: string): {
+async function resolveReferenceImageParts(referenceUrlOrDataUri: string): Promise<{
   mimeType: string;
   data: string;
-} {
-  const match = dataUri.match(/^data:([^;]+);base64,(.+)$/);
-  if (!match) {
-    throw new Error('Invalid reference image data URI.');
+}> {
+  if (referenceUrlOrDataUri.startsWith('data:')) {
+    const match = referenceUrlOrDataUri.match(/^data:([^;]+);base64,(.+)$/);
+    if (!match) {
+      throw new Error('Invalid reference image data URI.');
+    }
+    return { mimeType: match[1], data: match[2] };
   }
-  return { mimeType: match[1], data: match[2] };
+
+  if (referenceUrlOrDataUri.includes('/temp-assets/')) {
+    const filename = referenceUrlOrDataUri.split('/temp-assets/')[1].split('?')[0];
+    const localPath = path.join(process.cwd(), 'public', 'temp-assets', filename);
+    const { promises: fs } = await import('fs');
+    const buffer = await fs.readFile(localPath);
+    const lower = filename.toLowerCase();
+    const mimeType = lower.endsWith('.png')
+      ? 'image/png'
+      : lower.endsWith('.webp')
+        ? 'image/webp'
+        : 'image/jpeg';
+    return { mimeType, data: buffer.toString('base64') };
+  }
+
+  if (
+    referenceUrlOrDataUri.startsWith('http://') ||
+    referenceUrlOrDataUri.startsWith('https://')
+  ) {
+    const res = await fetch(referenceUrlOrDataUri);
+    if (!res.ok) {
+      throw new Error(`Failed to fetch reference image (${res.status}).`);
+    }
+    const arrayBuffer = await res.arrayBuffer();
+    const mimeType =
+      res.headers.get('content-type')?.split(';')[0] || 'image/jpeg';
+    return {
+      mimeType,
+      data: Buffer.from(arrayBuffer).toString('base64'),
+    };
+  }
+
+  throw new Error('Unsupported reference image URL format.');
 }
 
 function extractOutputImageDataUri(
@@ -73,12 +109,14 @@ export async function generateStraightImage(
   return generateStraightImageInternal(straightPrompt);
 }
 
-/** Generate a profile angle using a hero image as identity reference. */
+/** Generate a profile angle using a hero image (data URI or URL) as identity reference. */
 export async function generateProfileImage(
   promptText: string,
-  referenceDataUri: string
+  referenceUrlOrDataUri: string
 ): Promise<string> {
-  const { mimeType, data } = dataUriToBase64Parts(referenceDataUri);
+  const { mimeType, data } = await resolveReferenceImageParts(
+    referenceUrlOrDataUri
+  );
   const ai = getGeminiClient();
 
   const interaction = await ai.interactions.create({
@@ -91,7 +129,7 @@ export async function generateProfileImage(
       },
       {
         type: 'text',
-        text: `${promptText}\n\nUse the attached reference image as the strict identity anchor. Generate a new image that preserves the same person, clothing, and studio setup while applying only the new camera angle described above.`,
+        text: `${promptText}\n\nUse the attached reference image as the strict identity anchor. Generate a new image that preserves the same person, clothing, hairstyle drape, and studio setup while applying only the new camera angle described above.`,
       },
     ],
     response_format: IMAGE_RESPONSE_FORMAT,

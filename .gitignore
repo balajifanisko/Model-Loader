@@ -39,6 +39,8 @@ next-env.d.ts
 
 .genkit/*
 .env*
+service-account.json
+/public/temp-assets/
 
 # firebase
 firebase-debug.log
